@@ -28,6 +28,8 @@ def get_connection():
     )
 
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 5000")
 
     return connection
 
@@ -59,6 +61,12 @@ def initialize_database():
         )
         """
     )
+
+    # Add owner scoping without disturbing existing candidate/interview records.
+    candidate_columns = {row[1] for row in cursor.execute("PRAGMA table_info(candidates)")}
+    if "owner_id" not in candidate_columns:
+        cursor.execute("ALTER TABLE candidates ADD COLUMN owner_id TEXT")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_candidates_owner ON candidates(owner_id)")
 
     # --------------------------------------------------------
     # Interviews
@@ -101,6 +109,9 @@ def initialize_database():
             correctness REAL,
             completeness REAL,
             clarity REAL,
+            depth REAL,
+            concept_coverage REAL,
+            evaluation_status TEXT NOT NULL DEFAULT 'completed',
             feedback TEXT,
             strengths TEXT,
             weaknesses TEXT,
@@ -110,6 +121,16 @@ def initialize_database():
         )
         """
     )
+
+    # Lightweight forward-only schema migration for existing SQLite files.
+    existing_columns = {row[1] for row in cursor.execute("PRAGMA table_info(answers)").fetchall()}
+    for column, definition in {
+        "depth": "REAL",
+        "concept_coverage": "REAL",
+        "evaluation_status": "TEXT NOT NULL DEFAULT 'completed'",
+    }.items():
+        if column not in existing_columns:
+            cursor.execute(f"ALTER TABLE answers ADD COLUMN {column} {definition}")
 
     connection.commit()
     connection.close()
@@ -125,6 +146,7 @@ def create_candidate(
     skills,
     experience,
     job_role,
+    owner_id=None,
 ):
     """Create a candidate and return the candidate ID."""
 
@@ -139,9 +161,10 @@ def create_candidate(
             education,
             skills,
             experience,
-            job_role
+            job_role,
+            owner_id
         )
-        VALUES (?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?)
         """,
         (
             name,
@@ -149,6 +172,7 @@ def create_candidate(
             skills,
             experience,
             job_role,
+            str(owner_id) if owner_id is not None else None,
         ),
     )
 
@@ -229,8 +253,11 @@ def save_answer(
     feedback,
     strengths,
     weaknesses,
+    depth=None,
+    concept_coverage=None,
+    evaluation_status="completed",
 ):
-    """Save an evaluated interview answer."""
+    """Save a successfully evaluated answer (scores are stored on 0-100 scale)."""
 
     connection = get_connection()
     cursor = connection.cursor()
@@ -248,11 +275,14 @@ def save_answer(
             correctness,
             completeness,
             clarity,
+            depth,
+            concept_coverage,
+            evaluation_status,
             feedback,
             strengths,
             weaknesses
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             interview_id,
@@ -264,6 +294,9 @@ def save_answer(
             correctness,
             completeness,
             clarity,
+            depth,
+            concept_coverage,
+            evaluation_status,
             feedback,
             "\n".join(strengths)
             if isinstance(strengths, list)

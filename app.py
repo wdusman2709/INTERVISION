@@ -1,12 +1,22 @@
 
+import html
 import json
 import random
+from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
 from modules.scorer import score_answer
+from modules.accounts import (initialize_accounts, create_user, authenticate, get_user,
+    create_organization, join_organization, list_user_organizations,
+    organization_members, save_custom_rubric, list_custom_rubrics,
+    save_organization_assessment, list_organization_assessments)
+from modules.evaluation_repository import initialize_evaluation_storage, save_evaluation, list_evaluations
+from modules.universal_evaluator import evaluate_submission
+from modules.reports import evaluation_pdf
+from modules.rubrics import RUBRICS
 from modules.evaluator import evaluate_answer
 from modules.database import (
     initialize_database,
@@ -27,6 +37,50 @@ st.set_page_config(
 )
 
 initialize_database()
+from modules.database import DATABASE_PATH
+initialize_accounts(DATABASE_PATH)
+initialize_evaluation_storage(DATABASE_PATH)
+
+# Authentication gate: existing interview and assessment data stays in the same database.
+if "user" not in st.session_state:
+    st.session_state.user = None
+
+if not st.session_state.user:
+    st.markdown("# INTERVISION INTELLIGENCE")
+    st.caption("A universal platform for structured answer assessment and interview practice.")
+    login_tab, register_tab = st.tabs(["Sign in", "Create account"])
+    with login_tab:
+        with st.form("login_form"):
+            login_email = st.text_input("Email address")
+            login_password = st.text_input("Password", type="password")
+            login_submit = st.form_submit_button("Sign in", use_container_width=True)
+        if login_submit:
+            user = authenticate(DATABASE_PATH, login_email, login_password)
+            if user:
+                st.session_state.user = user
+                st.session_state.page = "home"
+                st.rerun()
+            else:
+                st.error("Email or password is incorrect.")
+    with register_tab:
+        with st.form("register_form"):
+            reg_name = st.text_input("Your name")
+            reg_email = st.text_input("Email address", key="reg_email")
+            reg_password = st.text_input("Password (at least 10 characters)", type="password", key="reg_password")
+            reg_confirm = st.text_input("Confirm password", type="password")
+            reg_submit = st.form_submit_button("Create account", use_container_width=True)
+        if reg_submit:
+            if reg_password != reg_confirm:
+                st.error("Passwords do not match.")
+            else:
+                try:
+                    create_user(DATABASE_PATH, reg_email, reg_name, reg_password)
+                    st.success("Account created. Sign in to continue.")
+                except ValueError as exc:
+                    st.error(str(exc))
+    st.stop()
+
+current_user = st.session_state.user
 
 # ============================================================
 # SESSION STATE
@@ -55,6 +109,26 @@ def reset_interview():
 def go_to(page):
     st.session_state.page = page
     st.rerun()
+
+# Global product navigation. The original interview pages remain available.
+with st.sidebar:
+    st.markdown("## INTERVISION")
+    st.caption(f"Signed in as {current_user['display_name']}")
+    nav_items = [
+        ("home", "Dashboard"), ("universal", "Universal evaluator"),
+        ("history", "Evaluation history"), ("analytics", "Analytics & reports"),
+        ("profile", "Interview practice"), ("organization", "Organization"),
+        ("account", "Account settings"),
+    ]
+    for page_key, page_label in nav_items:
+        if st.button(page_label, key=f"nav_{page_key}", use_container_width=True,
+                     type="primary" if st.session_state.get('page','home') == page_key else "secondary"):
+            go_to(page_key)
+    if st.button("Sign out", use_container_width=True):
+        st.session_state.user = None
+        for key in list(st.session_state.keys()):
+            if key not in ("user",): st.session_state.pop(key, None)
+        st.rerun()
 
 
 # ============================================================
@@ -315,10 +389,10 @@ def show_page_header(eyebrow, title, description):
     st.markdown(
         f"""
         <div style="margin-bottom: 24px;">
-            <div class="section-label">{eyebrow}</div>
-            <h1 style="margin-bottom: 8px;">{title}</h1>
+            <div class="section-label">{html.escape(str(eyebrow))}</div>
+            <h1 style="margin-bottom: 8px;">{html.escape(str(title))}</h1>
             <p style="color: #64748b; margin-top: 0;">
-                {description}
+                {html.escape(str(description))}
             </p>
         </div>
         """,
@@ -327,9 +401,21 @@ def show_page_header(eyebrow, title, description):
 
 
 def safe_score(value):
-    """Return a valid score between zero and ten."""
+    """Convert a canonical 0-100 score to the UI's legacy 0-10 scale."""
     try:
-        return max(0.0, min(10.0, float(value)))
+        numeric = float(value)
+        if not 0 <= numeric <= 100:
+            return 0.0
+        return numeric / 10.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def canonical_score(value):
+    """Validate and return a canonical score on a 0-100 scale."""
+    try:
+        numeric = float(value)
+        return max(0.0, min(100.0, numeric))
     except (TypeError, ValueError):
         return 0.0
 
@@ -339,6 +425,14 @@ def safe_score(value):
 # ============================================================
 
 if st.session_state.page == "home":
+
+    st.title("Your assessment workspace")
+    st.write("Practice interviews, evaluate written answers, and track improvement in one place.")
+    home_a, home_b, home_c = st.columns(3)
+    home_a.metric("Saved evaluations", len(list_evaluations(DATABASE_PATH, owner_id=current_user["id"], limit=500)))
+    home_b.metric("Organizations", len(list_user_organizations(DATABASE_PATH, current_user["id"])))
+    home_c.metric("Assessment modes", "5 + custom")
+    st.info("Use the sidebar to open the Universal Evaluator, your history, analytics, or the original interview practice flow.")
 
     st.markdown(
         """
@@ -523,6 +617,7 @@ elif st.session_state.page == "profile":
                     skills=skills.strip(),
                     experience=experience.strip(),
                     job_role=job_role,
+                    owner_id=current_user["id"],
                 )
 
                 st.session_state.name = name.strip()
@@ -608,8 +703,8 @@ elif st.session_state.page == "setup":
             use_container_width=True,
         ):
             try:
-                with open(
-                    "data/questions.json",
+                questions_path = Path(__file__).resolve().parent / "data" / "questions.json"
+                with questions_path.open(
                     "r",
                     encoding="utf-8",
                 ) as file:
@@ -787,10 +882,10 @@ elif st.session_state.page == "interview":
             <div class="question-label">
                 QUESTION {question_number + 1:02d}
                 &nbsp; · &nbsp;
-                {current_question.get("category", "General")}
+                {html.escape(str(current_question.get("category", "General")))}
             </div>
             <div class="question-text">
-                {current_question.get("question", "Question unavailable.")}
+                {html.escape(str(current_question.get("question", "Question unavailable.")))}
             </div>
         </div>
         """,
@@ -844,9 +939,12 @@ elif st.session_state.page == "interview":
                         )
 
                     if not isinstance(ai_result, dict):
-                        raise ValueError(
-                            "The evaluator did not return a valid result."
-                        )
+                        raise ValueError("The evaluator did not return a valid result.")
+                    if ai_result.get("status") != "completed":
+                        failure_detail = ai_result.get("error") or ai_result.get("feedback") or "Unknown AI evaluation error."
+                        st.error("AI evaluation failed. Your answer has not been scored or saved. Please check your Gemini API configuration and try again.")
+                        st.caption(f"Details: {failure_detail}")
+                        st.stop()
 
                     result = {
                         "question": current_question["question"],
@@ -887,21 +985,14 @@ elif st.session_state.page == "interview":
                                 "category",
                                 "General",
                             ),
-                            score=safe_score(
-                                ai_result.get("overall_score", 0)
-                            ),
-                            relevance=safe_score(
-                                ai_result.get("relevance", 0)
-                            ),
-                            correctness=safe_score(
-                                ai_result.get("correctness", 0)
-                            ),
-                            completeness=safe_score(
-                                ai_result.get("completeness", 0)
-                            ),
-                            clarity=safe_score(
-                                ai_result.get("clarity", 0)
-                            ),
+                            score=canonical_score(ai_result.get("overall_score", 0)),
+                            relevance=canonical_score(ai_result.get("relevance", 0)),
+                            correctness=canonical_score(ai_result.get("correctness", 0)),
+                            completeness=canonical_score(ai_result.get("completeness", 0)),
+                            clarity=canonical_score(ai_result.get("clarity", 0)),
+                            depth=canonical_score(ai_result.get("depth", 0)),
+                            concept_coverage=canonical_score(ai_result.get("concept_coverage", 0)),
+                            evaluation_status="completed",
                             feedback=ai_result.get(
                                 "feedback",
                                 "",
@@ -918,11 +1009,8 @@ elif st.session_state.page == "interview":
 
                         # Update interview statistics.
                         saved_scores = [
-                            safe_score(
-                                item.get("ai_evaluation", {}).get(
-                                    "overall_score",
-                                    0,
-                                )
+                            canonical_score(
+                                item.get("ai_evaluation", {}).get("overall_score", 0)
                             )
                             for item in st.session_state.answers
                         ]
@@ -1529,3 +1617,228 @@ elif st.session_state.page == "results":
         ):
             reset_interview()
             go_to("home")
+
+# ============================================================
+# UNIVERSAL EVALUATOR
+# ============================================================
+elif st.session_state.page == "universal":
+    st.title("Universal Evaluator")
+    st.caption("Evaluate answers, explanations and written submissions with transparent, weighted scoring.")
+    orgs = list_user_organizations(DATABASE_PATH, current_user["id"])
+    org_map = {o["name"]: o for o in orgs}
+    org_choice = st.selectbox("Save to workspace", ["Personal workspace"] + list(org_map))
+    active_org = org_map.get(org_choice)
+    custom_rubrics = list_custom_rubrics(DATABASE_PATH, active_org["id"]) if active_org else []
+    saved_assessments = list_organization_assessments(DATABASE_PATH, active_org["id"]) if active_org else []
+    selected_assessment = None
+    if saved_assessments:
+        assessment_labels = {f"{a['title']} ({a['evaluation_type']})": a for a in saved_assessments}
+        chosen_assessment = st.selectbox("Load a saved team assessment (optional)", ["Start from scratch"] + list(assessment_labels))
+        selected_assessment = assessment_labels.get(chosen_assessment)
+    type_options = {RUBRICS[k]["label"]: k for k in RUBRICS}
+    if custom_rubrics:
+        type_options.update({f"Organization: {r['name']}": f"custom:{r['id']}" for r in custom_rubrics})
+    with st.form("universal_evaluation_form"):
+        selected_label = st.selectbox("Evaluation type", list(type_options), index=(list(type_options.values()).index(selected_assessment['evaluation_type']) if selected_assessment and selected_assessment['evaluation_type'] in type_options.values() else 0))
+        assessment_level = st.selectbox("Expected level", ["Beginner", "Intermediate", "Advanced"])
+        prompt = st.text_area("Question or task", value=(selected_assessment['prompt'] if selected_assessment else ""), key=f"universal_prompt_{selected_assessment['id'] if selected_assessment else 'new'}", height=110, placeholder="Paste the question, assignment, prompt or assessment task...")
+        response_text = st.text_area("Your answer or submission", height=220, placeholder="Paste your answer, explanation, code or written submission...")
+        reference = st.text_area("Reference answer / marking guide (optional)", value=(selected_assessment['reference_answer'] if selected_assessment else ""), key=f"universal_reference_{selected_assessment['id'] if selected_assessment else 'new'}", height=110)
+        extra = st.text_area("Additional evaluation instructions (optional)", height=75)
+        submitted = st.form_submit_button("Evaluate submission", type="primary", use_container_width=True)
+    if submitted:
+        if not prompt.strip() or not response_text.strip():
+            st.error("Enter both a question/task and a submission.")
+        else:
+            evaluation_type = type_options[selected_label]
+            override = None
+            if evaluation_type.startswith("custom:"):
+                rubric_id = int(evaluation_type.split(":",1)[1])
+                override = next((r for r in custom_rubrics if r['id']==rubric_id), None)
+                evaluation_type = "custom"
+            with st.spinner("Evaluating your submission. This can take a little while if the AI provider is busy..."):
+                result = evaluate_submission(prompt=prompt, response_text=response_text,
+                    evaluation_type=evaluation_type, reference_answer=reference,
+                    rubric_instructions=f"Expected level: {assessment_level}. {extra}", rubric_override=override)
+            if result.get("status") != "completed":
+                st.error(result.get("error", "Evaluation failed."))
+                st.caption("No score was saved. Check Gemini configuration or try again later.")
+            else:
+                result["assessment_level"] = assessment_level
+                evaluation_id = save_evaluation(DATABASE_PATH, owner_id=current_user["id"],
+                    org_id=active_org["id"] if active_org else None, source_type="universal",
+                    prompt=prompt, response_text=response_text, result=result)
+                st.session_state.latest_evaluation = {"id":evaluation_id,"prompt":prompt,
+                    "response_text":response_text,"evaluation_type":evaluation_type,
+                    "overall_score":result["overall_score"],"result":result}
+                st.success(f"Evaluation completed and saved. Evaluation ID: {evaluation_id}")
+    latest = st.session_state.get("latest_evaluation")
+    if latest:
+        result = latest["result"]
+        st.divider(); st.subheader("Evaluation results")
+        st.metric("Overall score", f"{result['overall_score']:.1f}/100")
+        st.caption(f"Rubric: {result.get('rubric_label',latest['evaluation_type'])} · Version {result.get('rubric_version')} · Model {result.get('model_used','Gemini')}")
+        st.markdown("#### Dimension-wise scoring")
+        for dim, score in result["dimensions"].items():
+            weight = result["dimension_weights"].get(dim,0)
+            if score is None:
+                st.write(f"**{dim.replace('_',' ').title()}** — N/A · Weight: {weight}%")
+            else:
+                st.write(f"**{dim.replace('_',' ').title()}** — {score}/100 · Weight: {weight}%")
+                st.progress(int(score))
+            st.caption(result.get("dimension_feedback",{}).get(dim,""))
+        for title,key in [("Strengths","strengths"),("Missing concepts","missing_concepts"),("Areas to improve","improvements"),("Recommended next steps","suggested_next_steps"),("Evaluation evidence","evidence")]:
+            st.markdown(f"#### {title}")
+            values=result.get(key,[])
+            if values:
+                for value in values: st.markdown(f"- {value}")
+            else: st.caption("None identified.")
+        st.markdown("#### Personalized feedback")
+        st.info(result.get("feedback","No additional feedback."))
+        pdf_row={**latest,"result":result}
+        st.download_button("Download evaluation report (PDF)", evaluation_pdf(pdf_row),
+            file_name=f"intervision-evaluation-{latest['id']}.pdf", mime="application/pdf")
+
+# ============================================================
+# EVALUATION HISTORY
+# ============================================================
+elif st.session_state.page == "history":
+    st.title("Evaluation history")
+    rows=list_evaluations(DATABASE_PATH,owner_id=current_user["id"],limit=300)
+    if not rows:
+        st.info("Your completed evaluations will appear here.")
+    else:
+        df=pd.DataFrame([{"ID":r['id'],"Date":r['created_at'],"Type":r['evaluation_type'],"Score":r['overall_score'],"Task":r['prompt'][:100]} for r in rows])
+        st.dataframe(df,use_container_width=True,hide_index=True)
+        selected=st.selectbox("Open an evaluation",[r['id'] for r in rows])
+        row=next(r for r in rows if r['id']==selected)
+        result=json.loads(row['result_json'])
+        st.metric("Overall score",f"{row['overall_score']:.1f}/100")
+        st.write("**Task:**",row['prompt']); st.write("**Submission:**",row['response_text'])
+        st.json(result)
+        if len(rows) >= 2:
+            st.markdown("#### Compare two attempts")
+            compare_ids = [r['id'] for r in rows]
+            left_col, right_col = st.columns(2)
+            with left_col:
+                first_id = st.selectbox("Earlier / first attempt", compare_ids, index=min(1, len(compare_ids)-1), key="compare_first")
+            with right_col:
+                second_id = st.selectbox("Later / second attempt", compare_ids, index=0, key="compare_second")
+            first_row = next(r for r in rows if r['id']==first_id)
+            second_row = next(r for r in rows if r['id']==second_id)
+            first_result = json.loads(first_row['result_json']); second_result = json.loads(second_row['result_json'])
+            delta = float(second_row['overall_score']) - float(first_row['overall_score'])
+            st.metric("Score change (second minus first)", f"{delta:+.1f} points")
+            first_dims=first_result.get('dimensions',{}); second_dims=second_result.get('dimensions',{})
+            compare_data=[]
+            for dim in sorted(set(first_dims)|set(second_dims)):
+                a=first_dims.get(dim); b=second_dims.get(dim)
+                compare_data.append({'Dimension':dim.replace('_',' ').title(),'First':('N/A' if a is None else a),'Second':('N/A' if b is None else b),'Change':('—' if a is None or b is None else round(b-a,1))})
+            if compare_data: st.dataframe(pd.DataFrame(compare_data),use_container_width=True,hide_index=True)
+        report_row={**row,"result":result}
+        st.download_button("Download PDF report",evaluation_pdf(report_row),file_name=f"intervision-{row['id']}.pdf",mime="application/pdf")
+        csv_data=df.to_csv(index=False).encode('utf-8')
+        st.download_button("Export history as CSV",csv_data,file_name="intervision-history.csv",mime="text/csv")
+
+# ============================================================
+# ANALYTICS
+# ============================================================
+elif st.session_state.page == "analytics":
+    st.title("Analytics & progress")
+    rows=list_evaluations(DATABASE_PATH,owner_id=current_user["id"],limit=300)
+    if not rows:
+        st.info("Complete a few evaluations to unlock your personal analytics.")
+    else:
+        df=pd.DataFrame(rows)
+        avg=float(df['overall_score'].mean())
+        c1,c2,c3=st.columns(3); c1.metric("Evaluations",len(df)); c2.metric("Average score",f"{avg:.1f}/100"); c3.metric("Best score",f"{df['overall_score'].max():.1f}/100")
+        by_type=df.groupby('evaluation_type',as_index=False)['overall_score'].mean()
+        st.plotly_chart(px.bar(by_type,x='evaluation_type',y='overall_score',title='Average score by assessment type',range_y=[0,100]),use_container_width=True)
+        trend=df.sort_values(['created_at','id'])
+        st.plotly_chart(px.line(trend,x='created_at',y='overall_score',markers=True,title='Score progression',range_y=[0,100]),use_container_width=True)
+        st.download_button("Download analytics CSV",df[['id','created_at','evaluation_type','overall_score']].to_csv(index=False).encode(),file_name='intervision-analytics.csv',mime='text/csv')
+
+# ============================================================
+# ORGANIZATION WORKSPACE
+# ============================================================
+elif st.session_state.page == "organization":
+    st.title("Organization workspace")
+    st.caption("Create a team workspace, invite members with a code, and define shared assessment rubrics.")
+    create_tab, join_tab, manage_tab = st.tabs(["Create organization","Join organization","Manage workspace"])
+    with create_tab:
+        with st.form("create_org_form"):
+            org_name=st.text_input("Organization name")
+            org_submit=st.form_submit_button("Create workspace")
+        if org_submit:
+            try:
+                org=create_organization(DATABASE_PATH,current_user['id'],org_name)
+                st.success(f"Workspace created. Invite code: {org['invite_code']}")
+            except ValueError as exc: st.error(str(exc))
+    with join_tab:
+        with st.form("join_org_form"):
+            invite=st.text_input("Organization invite code")
+            join_submit=st.form_submit_button("Join workspace")
+        if join_submit:
+            try:
+                org=join_organization(DATABASE_PATH,current_user['id'],invite)
+                st.success(f"You joined {org['name']}.")
+            except ValueError as exc: st.error(str(exc))
+    with manage_tab:
+        orgs=list_user_organizations(DATABASE_PATH,current_user['id'])
+        if not orgs: st.info("Create or join an organization to manage a shared workspace.")
+        else:
+            org_choice=st.selectbox("Workspace",orgs,format_func=lambda o:f"{o['name']} ({o['role']})")
+            st.write(f"**Invite code:** `{org_choice['invite_code']}`")
+            st.markdown("#### Members")
+            member_rows=organization_members(DATABASE_PATH,org_choice['id'])
+            st.dataframe(pd.DataFrame(member_rows),use_container_width=True,hide_index=True)
+            shared_snapshot=list_evaluations(DATABASE_PATH,org_id=org_choice['id'],limit=300)
+            if shared_snapshot:
+                avg_org=sum(float(r['overall_score']) for r in shared_snapshot)/len(shared_snapshot)
+                m1,m2,m3=st.columns(3); m1.metric("Members",len(member_rows)); m2.metric("Shared evaluations",len(shared_snapshot)); m3.metric("Average score",f"{avg_org:.1f}/100")
+            if org_choice['role'] in ('owner','admin'):
+                st.markdown("#### Create a custom rubric")
+                with st.form("custom_rubric_form"):
+                    rubric_name=st.text_input("Rubric name")
+                    dimension_names=st.text_input("Dimensions (comma-separated)","accuracy,relevance,completeness,clarity")
+                    rubric_guidance=st.text_area("Rubric guidance","Assess the submission fairly against the stated task.")
+                    rubric_submit=st.form_submit_button("Save custom rubric")
+                if rubric_submit:
+                    names=[x.strip() for x in dimension_names.split(',') if x.strip()][:8]
+                    if len(names)<2: st.error("Enter at least two dimensions.")
+                    else:
+                        base=100//len(names); weights={n:base for n in names}; weights[names[-1]]+=100-sum(weights.values())
+                        try:
+                            save_custom_rubric(DATABASE_PATH,org_choice['id'],current_user['id'],rubric_name,weights,rubric_guidance)
+                            st.success("Custom rubric saved. It is available in the Universal Evaluator for this organization.")
+                        except ValueError as exc: st.error(str(exc))
+            st.markdown("#### Assessment library")
+            with st.form("org_assessment_form"):
+                assessment_title=st.text_input("Assessment title")
+                assessment_type=st.selectbox("Assessment type",list(RUBRICS),format_func=lambda k:RUBRICS[k]['label'])
+                assessment_prompt=st.text_area("Assessment prompt")
+                assessment_reference=st.text_area("Reference answer / marking guide")
+                assessment_submit=st.form_submit_button("Save reusable assessment")
+            if assessment_submit:
+                try:
+                    save_organization_assessment(DATABASE_PATH,org_choice['id'],current_user['id'],assessment_title,assessment_type,assessment_prompt,assessment_reference)
+                    st.success("Reusable assessment saved.")
+                except ValueError as exc: st.error(str(exc))
+            assessment_rows=list_organization_assessments(DATABASE_PATH,org_choice['id'])
+            if assessment_rows:
+                st.dataframe(pd.DataFrame([{'Title':a['title'],'Type':a['evaluation_type'],'Created':a['created_at']} for a in assessment_rows]),use_container_width=True,hide_index=True)
+            org_rows=list_evaluations(DATABASE_PATH,org_id=org_choice['id'],limit=300)
+            st.markdown("#### Shared assessment results")
+            if org_rows:
+                st.dataframe(pd.DataFrame([{'ID':r['id'],'Owner ID':r['owner_id'],'Date':r['created_at'],'Type':r['evaluation_type'],'Score':r['overall_score']} for r in org_rows]),use_container_width=True,hide_index=True)
+            else: st.caption("No shared evaluations yet. Select this workspace when submitting an evaluation.")
+
+# ============================================================
+# ACCOUNT SETTINGS
+# ============================================================
+elif st.session_state.page == "account":
+    st.title("Account settings")
+    st.write(f"**Name:** {current_user['display_name']}")
+    st.write(f"**Email:** {current_user['email']}")
+    st.caption("Passwords are stored as salted PBKDF2 hashes, never as plain text.")
+    st.info("For production deployment, configure HTTPS, backups, rate limiting, email verification, password reset, and managed authentication.")

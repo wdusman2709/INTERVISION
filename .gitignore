@@ -1,4 +1,19 @@
-.streamlit/secrets.toml
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
 .env
+.streamlit/secrets.toml
+*.log
+*.sqlite3
+*.db
+
+# Private credentials - never commit
+.streamlit/secrets.toml
+.streamlit/secrets.toml.save
+.env
+.env.*
+!.env.example
+*.pem
+*.key
