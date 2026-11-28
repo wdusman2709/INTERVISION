@@ -17,3 +17,17 @@ venv/
 !.env.example
 *.pem
 *.key
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local credentials
+.streamlit/secrets.toml
+.streamlit/secrets.toml.save
+
+# Temporary backup files
+*.pre_*_backup
+app_backup.py
+
