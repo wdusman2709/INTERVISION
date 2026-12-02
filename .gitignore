@@ -4,30 +4,17 @@ __pycache__/
 .venv/
 venv/
 .env
-.streamlit/secrets.toml
-*.log
-*.sqlite3
-*.db
-
-# Private credentials - never commit
-.streamlit/secrets.toml
-.streamlit/secrets.toml.save
-.env
 .env.*
 !.env.example
-*.pem
-*.key
-
-# Python cache
-__pycache__/
-*.py[cod]
-.pytest_cache/
-
-# Local credentials
 .streamlit/secrets.toml
 .streamlit/secrets.toml.save
-
-# Temporary backup files
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.pem
+*.key
 *.pre_*_backup
 app_backup.py
-
+*_backup.py
+*.zip

@@ -40,6 +40,10 @@ initialize_database()
 from modules.database import DATABASE_PATH
 initialize_accounts(DATABASE_PATH)
 initialize_evaluation_storage(DATABASE_PATH)
+from modules.audit import initialize_audit
+from modules.assessments import initialize_assessments
+initialize_audit(DATABASE_PATH)
+initialize_assessments(DATABASE_PATH)
 
 # Authentication gate: existing interview and assessment data stays in the same database.
 if "user" not in st.session_state:
@@ -119,6 +123,10 @@ with st.sidebar:
         ("history", "Evaluation history"), ("analytics", "Analytics & reports"),
         ("profile", "Interview practice"), ("organization", "Organization"),
         ("account", "Account settings"),
+        ("assessments", "Assessments"), ("coding_lab", "Coding Lab"),
+        ("interview_studio", "Interview Studio"), ("learning_center", "Learning Center"),
+        ("reports", "Reports"), ("security", "Security & Audit"),
+        ("integrations", "API & Integrations"),
     ]
     for page_key, page_label in nav_items:
         if st.button(page_label, key=f"nav_{page_key}", use_container_width=True,
@@ -379,6 +387,21 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+# INTERVISION dark intelligence dashboard theme (visual system aligned to supplied reference).
+st.markdown("""<style>
+.stApp{background:radial-gradient(ellipse at 75% 0%,#102c55 0%,#071326 48%,#050d1b 100%);color:#edf4ff}
+[data-testid="stSidebar"]{background:linear-gradient(180deg,#0b1830,#071326);border-right:1px solid #203b62}
+.block-container{max-width:1500px;padding-top:1.4rem}
+h1,h2,h3,[data-testid="stMetricLabel"]{color:#edf4ff!important}
+p,label,.stCaption{color:#b9cbe4}
+[data-testid="stMetric"]{background:linear-gradient(135deg,#142b50,#10223d);border:1px solid #24456f;border-radius:14px;padding:14px}
+.stButton>button,[data-testid="stFormSubmitButton"] button{border-radius:10px;border:1px solid #2b5c9b;background:linear-gradient(110deg,#174a91,#126f9d);color:white;font-weight:600}
+.stTextInput input,.stTextArea textarea,.stSelectbox div[data-baseweb="select"]{background:#0e2039;color:#edf4ff;border-color:#2a4569}
+[data-testid="stDataFrame"],[data-testid="stPlotlyChart"]{border:1px solid #203b62;border-radius:14px;background:#0d1c33;padding:8px}
+hr{border-color:#203b62}
+</style>""",unsafe_allow_html=True)
+
 
 
 # ============================================================
@@ -1842,3 +1865,30 @@ elif st.session_state.page == "account":
     st.write(f"**Email:** {current_user['email']}")
     st.caption("Passwords are stored as salted PBKDF2 hashes, never as plain text.")
     st.info("For production deployment, configure HTTPS, backups, rate limiting, email verification, password reset, and managed authentication.")
+
+
+# ============================================================
+# EXTENDED PLATFORM MODULES
+# ============================================================
+
+elif st.session_state.page == "assessments":
+    from pages.assessment_center import render
+    render(current_user)
+elif st.session_state.page == "coding_lab":
+    from pages.coding_labs import render
+    render(current_user)
+elif st.session_state.page == "interview_studio":
+    from pages.interview_studio import render
+    render(current_user)
+elif st.session_state.page == "learning_center":
+    from pages.learning_center import render
+    render(current_user)
+elif st.session_state.page == "reports":
+    from pages.reports_analytics import render
+    render(current_user)
+elif st.session_state.page == "security":
+    from pages.security_audit import render
+    render(current_user)
+elif st.session_state.page == "integrations":
+    from pages.integrations import render
+    render(current_user)
